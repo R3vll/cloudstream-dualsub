@@ -411,8 +411,10 @@ class GeneratorPlayer : FullScreenPlayer() {
         // Main needed because getCastSession needs to be on main thread
         runOnMainThread {
             val session = activity?.getCastSession() ?: return@runOnMainThread
-            val playingUrl = session.remoteMediaClient?.currentItem?.media?.contentUrl
-                ?: session.remoteMediaClient?.currentItem?.media?.contentId
+            val playingUrl = com.lagradost.cloudstream3.utils.CastProxy.originalUrl(
+                session.remoteMediaClient?.currentItem?.media?.contentUrl
+                    ?: session.remoteMediaClient?.currentItem?.media?.contentId
+            )
             val index = links.indexOfFirst { it.url == playingUrl }
                 .takeIf { it >= 0 }
                 ?: links.indexOfFirst { it.url == currentSelectedLink?.first?.url }

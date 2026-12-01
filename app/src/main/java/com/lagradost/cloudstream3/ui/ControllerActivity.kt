@@ -192,8 +192,10 @@ class SelectSourceController(val view: ImageView, val activity: ControllerActivi
                         bottomSheetDialog.findViewById<LinearLayout>(R.id.sort_providers_holder)?.visibility = GONE
                     } else {
                     // https://developers.google.com/cast/docs/reference/web_receiver/cast.framework.messages.MediaInformation
-                    val contentUrl = (remoteMediaClient?.currentItem?.media?.contentUrl
-                        ?: remoteMediaClient?.currentItem?.media?.contentId)
+                    val contentUrl = com.lagradost.cloudstream3.utils.CastProxy.originalUrl(
+                        remoteMediaClient?.currentItem?.media?.contentUrl
+                            ?: remoteMediaClient?.currentItem?.media?.contentId
+                    )
 
                     val sortingMethods = items.map { "${it.name} ${Qualities.getStringByInt(it.quality)}" }
                         .toTypedArray()

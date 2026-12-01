@@ -129,18 +129,11 @@ object CastDualSub {
         existingTrackCount: Int,
         primary: SubtitleData,
         secondary: SubtitleData,
+        link: ExtractorLink? = null,
     ): MergedCastTrack? {
-        // Embedded subtitles have no fetchable URL; only downloaded/online ones do.
-        if (primary.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO ||
-            secondary.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO
-        ) return null
-
-        val primaryText = download(primary) ?: return null
-        val secondaryText = download(secondary) ?: return null
-        val vtt = mergeToVtt(
-            DualSubtitleManager.parseSubtitleText(primaryText),
-            DualSubtitleManager.parseSubtitleText(secondaryText),
-        ) ?: return null
+        val primaryCues = cuesFor(primary, link) ?: return null
+        val secondaryCues = cuesFor(secondary, link) ?: return null
+        val vtt = mergeToVtt(primaryCues, secondaryCues) ?: return null
 
         CastSubServer.ensureStarted()
         val url = CastSubServer.url() ?: return null
@@ -159,11 +152,10 @@ object CastDualSub {
     suspend fun buildSingleTrack(
         existingTrackCount: Int,
         sub: SubtitleData,
+        link: ExtractorLink? = null,
     ): MergedCastTrack? {
-        if (sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) return null
-        val text = download(sub) ?: return null
-        val vtt = mergeToVtt(DualSubtitleManager.parseSubtitleText(text), emptyList())
-            ?: return null
+        val cues = cuesFor(sub, link) ?: return null
+        val vtt = mergeToVtt(cues, emptyList()) ?: return null
 
         CastSubServer.ensureStarted()
         val url = CastSubServer.url() ?: return null
@@ -173,6 +165,20 @@ object CastDualSub {
             name = sub.originalName,
             url = url,
         )
+    }
+
+    /**
+     * Cues for a subtitle. Embedded ones are extracted from the video file
+     * (this streams the whole file once, then the result is cached).
+     */
+    private suspend fun cuesFor(sub: SubtitleData, link: ExtractorLink?): List<DualSubtitleCue>? {
+        if (sub.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO) {
+            if (link == null) return null
+            val tracks = MkvSubExtractor.tracksFor(link)
+            return MkvSubExtractor.match(tracks, sub)?.cues?.takeIf { it.isNotEmpty() }
+        }
+        val text = download(sub) ?: return null
+        return DualSubtitleManager.parseSubtitleText(text)
     }
 
     private suspend fun download(sub: SubtitleData): String? {

@@ -7,7 +7,10 @@ import com.google.android.gms.cast.framework.CastSession
 import com.google.android.gms.cast.framework.media.RemoteMediaClient
 import com.google.android.gms.common.api.PendingResult
 import com.google.android.gms.common.images.WebImage
+import android.widget.Toast
+import com.lagradost.cloudstream3.CommonActivity.showToast
 import com.lagradost.cloudstream3.mvvm.logError
+import com.lagradost.cloudstream3.ui.player.SubtitleOrigin
 import com.lagradost.cloudstream3.ui.MetadataHolder
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
@@ -54,7 +57,7 @@ object CastHelper {
                 .build()
         }
 
-        val builder = MediaInfo.Builder(link.url)
+        val builder = MediaInfo.Builder(CastProxy.castUrl(link))
             .setStreamType(MediaInfo.STREAM_TYPE_BUFFERED)
             .setContentType(when(link.type) {
                 ExtractorLinkType.M3U8 -> MimeTypes.APPLICATION_M3U8
@@ -97,6 +100,11 @@ object CastHelper {
         }
     }
 
+    // Bumped on every cast start so a slow background subtitle extraction
+    // does not reload a cast the user has since replaced.
+    @Volatile
+    private var castGeneration = 0
+
     // The dual-sub pair currently sent to the TV as one merged track, if any.
     var activeDualSubtitles: Pair<SubtitleData, SubtitleData>? = null
         private set
@@ -119,6 +127,51 @@ object CastHelper {
         if (this == null) return false
         if (episodes.isEmpty()) return false
         if (currentEpisodeIndex >= episodes.size) return false
+
+        val generation = ++castGeneration
+        val hasEmbedded = listOfNotNull(activeSubtitle, secondarySubtitle)
+            .any { it.origin == SubtitleOrigin.EMBEDDED_IN_VIDEO }
+        if (hasEmbedded && activeSubtitle != null) {
+            // Embedded subtitles have no URL the TV can fetch. Start playing at
+            // once without them, extract the text tracks from the video file on
+            // the phone, then reload at the current position with the track.
+            val dualPair = secondarySubtitle?.let { activeSubtitle to it }
+            activeDualSubtitles = dualPair
+            val session = this
+            val ok = session.startCastInternal(
+                apiName, isMovie, title, poster, currentEpisodeIndex, episodes,
+                currentLinks, subtitles, startIndex, startTime, preferDirect,
+                null, null,
+            )
+            val link = startIndex?.let { currentLinks.getOrNull(it) } ?: currentLinks.firstOrNull()
+            main {
+                showToast("Extracting embedded subtitles for the TV. This can take a minute.", Toast.LENGTH_LONG)
+                val track = withContext(Dispatchers.IO) {
+                    if (dualPair != null) {
+                        CastDualSub.buildMergedTrack(
+                            castVttTracks(subtitles).size, dualPair.first, dualPair.second, link,
+                        )
+                    } else {
+                        CastDualSub.buildSingleTrack(castVttTracks(subtitles).size, activeSubtitle, link)
+                    }
+                }
+                if (generation != castGeneration || !session.isConnected) return@main
+                if (track == null) {
+                    showToast(
+                        "Could not extract that embedded subtitle. Only text subtitles inside mkv files work.",
+                        Toast.LENGTH_LONG
+                    )
+                    return@main
+                }
+                val position = session.remoteMediaClient?.approximateStreamPosition ?: startTime
+                session.startCastInternal(
+                    apiName, isMovie, title, poster, currentEpisodeIndex, episodes,
+                    currentLinks, subtitles, startIndex, position, preferDirect,
+                    activeSubtitle, track,
+                )
+            }
+            return ok
+        }
 
         if (activeSubtitle != null && secondarySubtitle != null) {
             // Dual subtitles on the TV: the default receiver renders a single

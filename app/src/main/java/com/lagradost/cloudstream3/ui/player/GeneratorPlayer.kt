@@ -53,6 +53,7 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.gms.cast.framework.CastButtonFactory
 import com.google.android.gms.cast.framework.CastContext
+import com.google.android.gms.cast.framework.CastSession
 import com.google.android.gms.cast.framework.Session
 import com.google.android.gms.cast.framework.SessionManager
 import com.google.android.gms.cast.framework.SessionManagerListener
@@ -249,7 +250,7 @@ class GeneratorPlayer : FullScreenPlayer() {
             com.lagradost.cloudstream3.utils.CastProxy.stop()
             if (!wasCasting) return
             val position = try {
-                session.remoteMediaClient?.approximateStreamPosition
+                (session as? CastSession)?.remoteMediaClient?.approximateStreamPosition
             } catch (_: Exception) {
                 null
             } ?: return

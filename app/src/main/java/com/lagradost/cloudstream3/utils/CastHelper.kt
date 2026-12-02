@@ -123,6 +123,8 @@ object CastHelper {
         preferDirect: Boolean = true,
         activeSubtitle: SubtitleData? = null,
         secondarySubtitle: SubtitleData? = null,
+        /** Called when every link has failed to load on the TV. */
+        onAllLinksFailed: (() -> Unit)? = null,
     ): Boolean {
         if (this == null) return false
         if (episodes.isEmpty()) return false
@@ -142,6 +144,7 @@ object CastHelper {
                 apiName, isMovie, title, poster, currentEpisodeIndex, episodes,
                 currentLinks, subtitles, startIndex, startTime, preferDirect,
                 null, null,
+                onAllLinksFailed = onAllLinksFailed,
             )
             val link = startIndex?.let { currentLinks.getOrNull(it) } ?: currentLinks.firstOrNull()
             main {
@@ -168,6 +171,7 @@ object CastHelper {
                     apiName, isMovie, title, poster, currentEpisodeIndex, episodes,
                     currentLinks, subtitles, startIndex, position, preferDirect,
                     activeSubtitle, track,
+                    onAllLinksFailed = onAllLinksFailed,
                 )
             }
             return ok
@@ -187,10 +191,21 @@ object CastHelper {
                         secondarySubtitle,
                     )
                 }
+                // Any other non-VTT subtitle becomes a switchable cast track
+                // too, instead of only the merged pair being usable.
+                val rest = subtitles.filter {
+                    it.url != activeSubtitle.url && it.url != secondarySubtitle.url &&
+                        !it.url.substringBefore('?').lowercase().endsWith(".vtt")
+                }
+                val converted = convertSubtitlesToVtt(
+                    rest, castVttTracks(subtitles).size + 1
+                )
                 session.startCastInternal(
                     apiName, isMovie, title, poster, currentEpisodeIndex, episodes,
                     currentLinks, subtitles, startIndex, startTime, preferDirect,
                     activeSubtitle, merged,
+                    convertedTracks = converted,
+                    onAllLinksFailed = onAllLinksFailed,
                 )
             }
             return true
@@ -198,20 +213,25 @@ object CastHelper {
 
         activeDualSubtitles = null
 
-        if (activeSubtitle != null &&
-            castVttTracks(subtitles).none { it.second.url == activeSubtitle.url }
-        ) {
-            // The receiver only renders WebVTT; convert internet subtitles
-            // (usually srt) and serve them from the phone.
+        val nonVtt = subtitles.filter {
+            !it.url.substringBefore('?').lowercase().endsWith(".vtt")
+        }
+        if (nonVtt.isNotEmpty()) {
+            // The receiver only renders WebVTT, so convert every other
+            // subtitle up front and serve them from the phone. Previously
+            // only the subtitle active at load time was converted, so no
+            // other non-VTT subtitle could be switched to mid-cast.
             val session = this
             main {
-                val converted = withContext(Dispatchers.IO) {
-                    CastDualSub.buildSingleTrack(castVttTracks(subtitles).size, activeSubtitle)
-                }
+                val converted = convertSubtitlesToVtt(
+                    nonVtt, castVttTracks(subtitles).size
+                )
                 session.startCastInternal(
                     apiName, isMovie, title, poster, currentEpisodeIndex, episodes,
                     currentLinks, subtitles, startIndex, startTime, preferDirect,
-                    activeSubtitle, converted,
+                    activeSubtitle, null,
+                    convertedTracks = converted,
+                    onAllLinksFailed = onAllLinksFailed,
                 )
             }
             return true
@@ -221,7 +241,23 @@ object CastHelper {
             apiName, isMovie, title, poster, currentEpisodeIndex, episodes,
             currentLinks, subtitles, startIndex, startTime, preferDirect,
             activeSubtitle, null,
+            onAllLinksFailed = onAllLinksFailed,
         )
+    }
+
+    /**
+     * Converts subtitles the receiver cannot render (srt, ass, …) into
+     * WebVTT tracks served from the phone, each with the id it will have in
+     * the cast MediaInfo. Subtitles that cannot be converted (e.g. embedded
+     * ones without a link) are skipped, not failed.
+     */
+    private suspend fun convertSubtitlesToVtt(
+        subs: List<SubtitleData>,
+        baseId: Int,
+    ): List<MergedCastTrack> = withContext(Dispatchers.IO) {
+        subs.mapIndexedNotNull { index, sub ->
+            CastDualSub.buildSingleTrack(baseId + index, sub)
+        }
     }
 
     private fun CastSession.startCastInternal(
@@ -238,6 +274,8 @@ object CastHelper {
         preferDirect: Boolean = true,
         activeSubtitle: SubtitleData? = null,
         mergedTrack: MergedCastTrack? = null,
+        convertedTracks: List<MergedCastTrack> = emptyList(),
+        onAllLinksFailed: (() -> Unit)? = null,
     ): Boolean {
         try {
             if (episodes.isEmpty()) return false
@@ -272,8 +310,14 @@ object CastHelper {
 
             // Remember which tracks are active so mid-cast switches keep the
             // other track active too. The audio default is left to the receiver.
+            // A converted (ex-srt/ass) subtitle is active via its converted
+            // track; a native VTT subtitle via its own track id.
+            convertedTrackSources = convertedTracks.mapNotNull { track ->
+                track.sourceUrl?.let { track.id to it }
+            }.toMap()
             activeTextTrackId = mergedTrack?.id ?: activeSubtitle?.let { sel ->
-                castVttTracks(subtitles).firstOrNull { it.second.url == sel.url }?.first
+                convertedTracks.firstOrNull { it.sourceUrl == sel.url }?.id
+                    ?: castVttTracks(subtitles).firstOrNull { it.second.url == sel.url }?.first
             }
             activeAudioTrackId = null
 
@@ -296,7 +340,14 @@ object CastHelper {
                     index,
                     JSONObject(holder.toJson()),
                     subtitles,
-                    extraTracks = listOfNotNull(mergedTrack?.let { track ->
+                    extraTracks = convertedTracks.map { track ->
+                        MediaTrack.Builder(track.id, MediaTrack.TYPE_TEXT)
+                            .setName(track.name)
+                            .setSubtype(MediaTrack.SUBTYPE_SUBTITLES)
+                            .setContentId(track.url)
+                            .setContentType("text/vtt")
+                            .build()
+                    } + listOfNotNull(mergedTrack?.let { track ->
                         MediaTrack.Builder(track.id, MediaTrack.TYPE_TEXT)
                             .setName(track.name)
                             .setSubtype(MediaTrack.SUBTYPE_SUBTITLES)
@@ -310,9 +361,23 @@ object CastHelper {
                 .setCurrentTime(startTime ?: 0L)
             activeTextTrackId?.let { loadRequest.setActiveTrackIds(longArrayOf(it)) }
 
-            awaitLinks(
-                this.remoteMediaClient?.load(loadRequest.build())
-            ) {
+            // Every link has failed on the TV: say so and hand control back
+            // to the caller so local playback can resume, instead of leaving
+            // the player paused with nothing playing anywhere.
+            fun onCastExhausted() {
+                showToast("Casting failed on all sources", Toast.LENGTH_LONG)
+                onAllLinksFailed?.invoke()
+            }
+
+            val pending = this.remoteMediaClient?.load(loadRequest.build())
+            if (pending == null) {
+                // No media client to load with (session gone mid-start):
+                // previously this silently did nothing and left the local
+                // player paused. Treat it as an exhausted cast.
+                onCastExhausted()
+                return false
+            }
+            awaitLinks(pending) {
                 if (orderedLinks.size > index + 1)
                     startCastInternal(
                         apiName,
@@ -327,8 +392,12 @@ object CastHelper {
                         startTime,
                         preferDirect = false,
                         activeSubtitle = activeSubtitle,
-                        mergedTrack = mergedTrack
+                        mergedTrack = mergedTrack,
+                        convertedTracks = convertedTracks,
+                        onAllLinksFailed = onAllLinksFailed,
                     )
+                else
+                    onCastExhausted()
             }
             return true
         } catch (e: Exception) {
@@ -353,6 +422,23 @@ object CastHelper {
     private var activeTextTrackId: Long? = null
     private var activeAudioTrackId: Long? = null
 
+    /** Converted (ex-srt/ass) cast tracks from the last load: track id to
+     * the source subtitle URL they were converted from. */
+    private var convertedTrackSources: Map<Long, String> = emptyMap()
+
+    /**
+     * Track id the TV can switch to for this subtitle: its native VTT track,
+     * or its converted track when the subtitle was converted at cast start.
+     * Null when the subtitle has no cast track yet.
+     */
+    fun castTrackIdFor(subtitles: List<SubtitleData>, subtitle: SubtitleData?): Long? {
+        if (subtitle == null) return null
+        castVttTracks(subtitles).firstOrNull { it.second.url == subtitle.url }
+            ?.let { return it.first }
+        return convertedTrackSources.entries
+            .firstOrNull { it.value == subtitle.url }?.key
+    }
+
     private fun CastSession?.applyActiveCastTracks() {
         val client = this?.remoteMediaClient ?: return
         val ids = listOfNotNull(activeTextTrackId, activeAudioTrackId)
@@ -363,9 +449,7 @@ object CastHelper {
     fun CastSession?.setCastSubtitle(subtitles: List<SubtitleData>, subtitle: SubtitleData?) {
         if (this == null) return
         activeDualSubtitles = null
-        activeTextTrackId = subtitle?.let { sel ->
-            castVttTracks(subtitles).firstOrNull { it.second.url == sel.url }?.first
-        }
+        activeTextTrackId = castTrackIdFor(subtitles, subtitle)
         applyActiveCastTracks()
     }
 

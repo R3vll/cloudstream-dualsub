@@ -7,6 +7,8 @@ on:
       - '*.md'
       - '*.json'
       - '**/wcokey.txt'
+  # Manual runs let the token step be tested without a push to main.
+  workflow_dispatch:
 
 concurrency:
   group: "pre-release"
@@ -25,7 +27,18 @@ jobs:
       with:
         app_id: ${{ secrets.GH_APP_ID }}
         private_key: ${{ secrets.GH_APP_KEY }}
-        repository: "recloudstream/secrets"
+        # NOTE: tibdex/github-app-token@v2 has no `repository` input at all
+        # (see its action.yml). The old `repository: "recloudstream/secrets"`
+        # was silently ignored, so the action fell back to its defaults:
+        # installation_retrieval_mode `repository` on this repo
+        # (R3vll/cloudstream-dualsub), where the GitHub App is not installed,
+        # and token creation failed immediately. Target the installation on
+        # recloudstream/secrets explicitly instead. `repositories` takes bare
+        # repository names, not "owner/repo" full names.
+        installation_retrieval_mode: repository
+        installation_retrieval_payload: recloudstream/secrets
+        repositories: >-
+          ["secrets"]
 
     - uses: actions/checkout@v6
 

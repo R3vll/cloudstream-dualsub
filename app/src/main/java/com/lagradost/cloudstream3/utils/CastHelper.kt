@@ -5,6 +5,8 @@ import androidx.media3.common.MimeTypes
 import com.google.android.gms.cast.*
 import com.google.android.gms.cast.framework.CastSession
 import com.google.android.gms.cast.framework.media.RemoteMediaClient
+import com.google.android.gms.cast.MediaStatus
+import java.util.concurrent.atomic.AtomicBoolean
 import com.google.android.gms.common.api.PendingResult
 import com.google.android.gms.common.images.WebImage
 import android.widget.Toast
@@ -301,7 +303,13 @@ object CastHelper {
             // with the best direct link instead of one that is bound to fail.
             // Only on the initial cast: retries walk the list in order and must
             // not jump back to a link that already failed.
-            if (preferDirect && (orderedLinks[index].headers.isNotEmpty() || orderedLinks[index].referer.isNotBlank())) {
+            // The on-phone proxy serves header links to the TV, so a link
+            // that needs headers is playable when the proxy is up: only
+            // jump away from the chosen link when the proxy is unavailable.
+            // Before this, the TV was always handed a different (direct)
+            // source than the one that plays on the phone, even when the
+            // chosen source would have worked through the proxy.
+            if (preferDirect && (orderedLinks[index].headers.isNotEmpty() || orderedLinks[index].referer.isNotBlank()) && !CastProxy.available()) {
                 val firstDirect = orderedLinks.indexOfFirst {
                     it.headers.isEmpty() && it.referer.isBlank()
                 }
@@ -369,7 +377,8 @@ object CastHelper {
                 onAllLinksFailed?.invoke()
             }
 
-            val pending = this.remoteMediaClient?.load(loadRequest.build())
+            val client = this.remoteMediaClient
+            val pending = client?.load(loadRequest.build())
             if (pending == null) {
                 // No media client to load with (session gone mid-start):
                 // previously this silently did nothing and left the local
@@ -377,7 +386,19 @@ object CastHelper {
                 onCastExhausted()
                 return false
             }
-            awaitLinks(pending) {
+            // load() returning success only means the receiver accepted the
+            // item, not that it can fetch or play it. A receiver that cannot
+            // play the media reports IDLE with a failure reason, which
+            // nobody watched before: the TV sat black / loading forever,
+            // the phone thought casting worked, and no other source was
+            // ever tried. Watch for that and run the same next-link retry
+            // as a load failure. Guarded so a load failure and a status
+            // failure for the same item retry only once.
+            var statusCallback: RemoteMediaClient.Callback? = null
+            val retryDone = AtomicBoolean(false)
+            fun tryNextLink() {
+                if (!retryDone.compareAndSet(false, true)) return
+                statusCallback?.let { client?.unregisterCallback(it) }
                 if (orderedLinks.size > index + 1)
                     startCastInternal(
                         apiName,
@@ -399,6 +420,36 @@ object CastHelper {
                 else
                     onCastExhausted()
             }
+            statusCallback = object : RemoteMediaClient.Callback() {
+                override fun onStatusUpdated() {
+                    val status = client?.mediaStatus ?: return
+                    // Only react to the item we just loaded, not a stale
+                    // status left over from a previous load.
+                    if (status.mediaInfo?.contentId != mediaItem.contentId) return
+                    when (status.playerState) {
+                        MediaStatus.PLAYER_STATE_PLAYING,
+                        MediaStatus.PLAYER_STATE_BUFFERING,
+                        MediaStatus.PLAYER_STATE_PAUSED -> {
+                            // The TV is playing (or buffering / paused after
+                            // playing): this load worked, stop watching it.
+                            client?.unregisterCallback(this)
+                        }
+                        MediaStatus.PLAYER_STATE_IDLE -> {
+                            val reason = status.idleReason
+                            if (reason != MediaStatus.IDLE_REASON_NONE &&
+                                reason != MediaStatus.IDLE_REASON_FINISHED &&
+                                reason != MediaStatus.IDLE_REASON_CANCELED &&
+                                reason != MediaStatus.IDLE_REASON_INTERRUPTED
+                            ) {
+                                println("CAST LOAD FAILED ON TV (idleReason=$reason), TRY NEXT")
+                                tryNextLink()
+                            }
+                        }
+                    }
+                }
+            }
+            client?.registerCallback(statusCallback)
+            awaitLinks(pending) { tryNextLink() }
             return true
         } catch (e: Exception) {
             logError(e)

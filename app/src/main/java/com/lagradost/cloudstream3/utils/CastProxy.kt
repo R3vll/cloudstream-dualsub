@@ -157,7 +157,9 @@ object CastProxy {
         }
         val name = link.url.substringBefore('?').substringAfterLast('/')
             .takeIf { it.isNotBlank() && it.length < 80 } ?: "video"
-        return "http://$ip:$port/p/$id/$name"
+        val proxyUrl = "http://$ip:$port/p/$id/$name"
+        println("CAST PROXY: TV will load $proxyUrl for ${link.url}")
+        return proxyUrl
     }
 
     /** Maps a proxy URL back to the original source URL (other URLs pass through). */
@@ -396,10 +398,37 @@ object CastProxy {
 
     private fun localIpAddress(): String? {
         return try {
-            NetworkInterface.getNetworkInterfaces().toList()
-                .flatMap { it.inetAddresses.toList() }
-                .firstOrNull { !it.isLoopbackAddress && it is Inet4Address && it.isSiteLocalAddress }
-                ?.hostAddress
+            // The first site-local address in interface order is not
+            // necessarily the Wi-Fi one the TV can reach: a VPN (tun),
+            // mobile (rmnet) or tethering interface can come first, and
+            // the TV then gets a proxy URL it can never connect to, so
+            // the stream plays on the phone and never starts on the TV.
+            // Prefer Wi-Fi / ethernet, skip VPN and mobile interfaces,
+            // and prefer the usual home-LAN ranges.
+            val candidates = NetworkInterface.getNetworkInterfaces().toList()
+                .filter { it.isUp && !it.isLoopback }
+                .flatMap { iface -> iface.inetAddresses.toList().map { iface to it } }
+                .filter { (_, addr) ->
+                    !addr.isLoopbackAddress && addr is Inet4Address && addr.isSiteLocalAddress
+                }
+            fun score(iface: NetworkInterface, addr: Inet4Address): Int {
+                val name = iface.name.lowercase()
+                var score = 0
+                when {
+                    name.startsWith("wlan") || name.startsWith("eth") -> score += 10
+                    name.startsWith("tun") || name.startsWith("ppp") ||
+                        name.startsWith("rmnet") || name.startsWith("ccmni") -> score -= 10
+                }
+                val ip = addr.hostAddress ?: ""
+                when {
+                    ip.startsWith("192.168.") -> score += 3
+                    ip.startsWith("10.") -> score += 2
+                    ip.startsWith("172.") -> score += 1
+                }
+                return score
+            }
+            candidates.maxByOrNull { (iface, addr) -> score(iface, addr as Inet4Address) }
+                ?.second?.hostAddress
         } catch (_: Exception) {
             null
         }

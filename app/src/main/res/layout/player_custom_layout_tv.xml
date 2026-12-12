@@ -1208,4 +1208,40 @@
         </androidx.recyclerview.widget.RecyclerView>
     </LinearLayout>
 
+    <!--
+        The shared PlayerCustomLayoutBinding (built from player_custom_layout.xml and
+        bound to this layout's player_holder by FullScreenPlayer) requires every id
+        that the phone layout declares. These three were missing here, so bind()
+        threw "Missing required view with ID: player_media_route_button" and killed
+        the app the moment play was pressed on a TV. The TV player has no use for
+        them (no cast button, and ffwd/rew are handled by the remote), so they stay
+        present for the binding, zero-sized, invisible and unreachable by focus.
+    -->
+    <androidx.mediarouter.app.MediaRouteButton
+        android:id="@+id/player_media_route_button"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        android:clickable="false"
+        android:focusable="false"
+        android:focusableInTouchMode="false"
+        android:visibility="gone" />
+
+    <ImageButton
+        android:id="@+id/player_rew"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        android:clickable="false"
+        android:focusable="false"
+        android:focusableInTouchMode="false"
+        android:visibility="gone" />
+
+    <ImageButton
+        android:id="@+id/player_ffwd"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        android:clickable="false"
+        android:focusable="false"
+        android:focusableInTouchMode="false"
+        android:visibility="gone" />
+
 </FrameLayout>

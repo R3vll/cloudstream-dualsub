@@ -1252,6 +1252,14 @@ class CS3IPlayer : IPlayer {
                         }
                     }
 
+                    // Software decoding is off by default on TV layouts, so the
+                    // TV was limited to its own hardware decoders with no
+                    // fallback: a stream whose codec the TV cannot decode failed
+                    // outright (the phone plays the same link in software, so it
+                    // looked like the TV simply showed nothing). Hardware stays
+                    // first, this only allows a software decoder as the fallback.
+                    factory.setEnableDecoderFallback(true)
+
                     val style = CustomDecoder.style
                     // Custom TextOutput to apply cue styling and rules to all subtitles
                     val customTextOutput = TextOutput { cue ->

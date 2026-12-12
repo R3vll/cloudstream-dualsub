@@ -23,19 +23,44 @@ import kotlin.concurrent.thread
  * The phone registers the source here, the TV is given a plain
  * http://phone-ip:port/... URL, and every request from the TV is forwarded to
  * the real server with the right headers (Range requests included). HLS
- * playlists are rewritten so every segment, key and sub-playlist also goes
- * through the proxy with the same headers.
+ * playlists and DASH manifests are rewritten so every segment, key and
+ * sub-playlist also goes through the proxy with the same headers.
  */
 object CastProxy {
+    /** How long a registered proxy entry stays usable before it expires. */
+    private const val ENTRY_TTL_MS = 2 * 60 * 60 * 1000L // 2 hours
+
     private class Entry(
         val url: String,
         val headers: Map<String, String>,
         val hlsHint: Boolean,
-    )
+        /** True when the link is DASH: its manifest needs MPD rewriting. */
+        val dashHint: Boolean = false,
+        /**
+         * True for manifest/base entries: the TV resolves relative segment
+         * paths against this entry's URL, so the request path suffix is
+         * resolved against [url] instead of being ignored.
+         */
+        val isBase: Boolean = false,
+        val createdAtMs: Long = System.currentTimeMillis(),
+    ) {
+        fun isExpired(): Boolean =
+            System.currentTimeMillis() - createdAtMs > ENTRY_TTL_MS
+    }
 
     private val entries = ConcurrentHashMap<String, Entry>()
     private val keyToId = ConcurrentHashMap<String, String>()
     private val counter = AtomicLong(0)
+
+    /** Drops entries older than [ENTRY_TTL_MS] so they do not live forever. */
+    private fun pruneExpired() {
+        val expiredIds = entries.entries
+            .filter { it.value.isExpired() }
+            .map { it.key }
+        if (expiredIds.isEmpty()) return
+        expiredIds.forEach { entries.remove(it) }
+        keyToId.entries.removeIf { it.value in expiredIds }
+    }
 
     @Volatile
     private var socket: ServerSocket? = null
@@ -64,7 +89,8 @@ object CastProxy {
             socket = server
             port = server.localPort
             thread(isDaemon = true, name = "CastProxy") {
-                while (true) {
+                // Ends when stop() closes the socket and clears it.
+                while (socket != null) {
                     try {
                         val c = server.accept()
                         thread(isDaemon = true, name = "CastProxyConn") { serve(c) }
@@ -77,6 +103,23 @@ object CastProxy {
             logError(t)
             false
         }
+    }
+
+    /**
+     * Stops the proxy and forgets every registered entry. Call when a cast
+     * session ends so proxied source URLs do not stay reachable on the LAN
+     * after the TV has disconnected. A later cast restarts it on demand.
+     */
+    @Synchronized
+    fun stop() {
+        try {
+            socket?.close()
+        } catch (_: Exception) {
+        }
+        socket = null
+        port = 0
+        entries.clear()
+        keyToId.clear()
     }
 
     /** True when the link cannot be fetched by the TV without help. */
@@ -105,15 +148,18 @@ object CastProxy {
         if (!available()) return link.url
         val ip = localIpAddress() ?: return link.url
         val headers = buildHeaders(link)
+        pruneExpired()
         val key = link.url + "|" + headers.toString()
         val id = keyToId.getOrPut(key) {
             val newId = counter.incrementAndGet().toString(36)
-            entries[newId] = Entry(link.url, headers, link.isM3u8)
+            entries[newId] = Entry(link.url, headers, link.isM3u8, link.type == ExtractorLinkType.DASH)
             newId
         }
         val name = link.url.substringBefore('?').substringAfterLast('/')
             .takeIf { it.isNotBlank() && it.length < 80 } ?: "video"
-        return "http://$ip:$port/p/$id/$name"
+        val proxyUrl = "http://$ip:$port/p/$id/$name"
+        println("CAST PROXY: TV will load $proxyUrl for ${link.url}")
+        return proxyUrl
     }
 
     /** Maps a proxy URL back to the original source URL (other URLs pass through). */
@@ -121,14 +167,32 @@ object CastProxy {
         if (url == null) return null
         val id = Regex("^http://[^/]+/p/([0-9a-z]+)/").find(url)?.groupValues?.get(1)
             ?: return url
-        return entries[id]?.url ?: url
+        val entry = entries[id]?.takeIf { !it.isExpired() } ?: return url
+        return entry.url
     }
 
     private fun register(url: String, headers: Map<String, String>): String {
+        pruneExpired()
         val key = "$url|$headers"
         return keyToId.getOrPut(key) {
             val newId = counter.incrementAndGet().toString(36)
             entries[newId] = Entry(url, headers, false)
+            newId
+        }
+    }
+
+    /**
+     * Registers a manifest/base URL the TV resolves relative segment paths
+     * against (DASH `<BaseURL>`). Unlike [register], requests to this entry
+     * resolve their path suffix against the entry URL, so segment templates
+     * such as `seg-$Number$.m4s` keep working.
+     */
+    private fun registerBase(url: String, headers: Map<String, String>): String {
+        pruneExpired()
+        val key = "$url|$headers|base"
+        return keyToId.getOrPut(key) {
+            val newId = counter.incrementAndGet().toString(36)
+            entries[newId] = Entry(url, headers, false, isBase = true)
             newId
         }
     }
@@ -167,15 +231,35 @@ object CastProxy {
                     out.flush()
                     return
                 }
-                val id = Regex("^/p/([0-9a-z]+)(/|$)").find(path)?.groupValues?.get(1)
-                val entry = id?.let { entries[it] }
+                val pathMatch = Regex("^/p/([0-9a-z]+)(?:/(.*))?$").find(path)
+                val id = pathMatch?.groupValues?.get(1)
+                // Path after the entry id, e.g. a DASH segment the receiver
+                // resolved against a proxied BaseURL.
+                val suffix = pathMatch?.groupValues?.getOrNull(2).orEmpty()
+                val entry = id?.let { entries[it] }?.takeIf { !it.isExpired() }
+                    ?: run {
+                        // Expired entries are gone for good, not just stale.
+                        if (id != null) {
+                            entries.remove(id)
+                            keyToId.entries.removeIf { it.value == id }
+                        }
+                        null
+                    }
                 if (entry == null) {
                     out.write("HTTP/1.1 404 Not Found\r\n${cors}Content-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
                     out.flush()
                     return
                 }
 
-                val rb = Request.Builder().url(entry.url)
+                // Base entries (DASH manifests) serve the path the receiver
+                // resolved against them; plain entries serve their fixed URL
+                // and ignore the trailing file name, as before.
+                val upstreamUrl = if (entry.isBase && suffix.isNotEmpty()) {
+                    resolve(entry.url, suffix) ?: entry.url
+                } else {
+                    entry.url
+                }
+                val rb = Request.Builder().url(upstreamUrl)
                 entry.headers.forEach { (k, v) -> rb.header(k, v) }
                 reqHeaders["range"]?.let { rb.header("Range", it) }
                 if (method == "HEAD") rb.head()
@@ -189,7 +273,28 @@ object CastProxy {
                                     upstreamType.contains("mpegurl", true) ||
                                     finalUrl.substringBefore('?').lowercase().endsWith(".m3u8")
                             )
+                    val isManifest = method == "GET" && resp.code == 200 && (
+                            entry.dashHint ||
+                                    upstreamType.contains("dash+xml", true) ||
+                                    finalUrl.substringBefore('?').lowercase().endsWith(".mpd")
+                            )
                     val reason = resp.message.ifBlank { "OK" }
+
+                    if (isManifest) {
+                        val text = body.string()
+                        val rewritten = rewriteManifest(text, finalUrl, entry.headers)
+                        val bytes = rewritten.toByteArray(Charsets.UTF_8)
+                        out.write(
+                            ("HTTP/1.1 200 OK\r\n" +
+                                    "Content-Type: application/dash+xml\r\n" +
+                                    cors +
+                                    "Cache-Control: no-cache\r\n" +
+                                    "Content-Length: ${bytes.size}\r\nConnection: close\r\n\r\n").toByteArray()
+                        )
+                        out.write(bytes)
+                        out.flush()
+                        return@use
+                    }
 
                     if (isPlaylist) {
                         val text = body.string()
@@ -255,12 +360,75 @@ object CastProxy {
         return sb.toString()
     }
 
+    /**
+     * Rewrites a DASH manifest (MPD) so the receiver fetches everything
+     * through the proxy with the source's headers, mirroring [rewritePlaylist]:
+     *
+     * - `<BaseURL>` values become proxied base entries, so relative segment
+     *   paths the receiver resolves against them reach the proxy.
+     * - Concrete `media` / `initialization` URLs (SegmentTemplate without
+     *   template variables, SegmentURL) are registered individually.
+     * - Template variables (`$Number$`, `$Time$`, …) are left untouched:
+     *   the receiver substitutes them first and the result resolves against
+     *   the proxied BaseURL, which the proxy serves as a base entry.
+     */
+    private fun rewriteManifest(text: String, baseUrl: String, headers: Map<String, String>): String {
+        val ip = localIpAddress() ?: return text
+        fun proxied(ref: String): String {
+            val abs = resolve(baseUrl, ref.trim()) ?: return ref
+            return proxyRef(ip, register(abs, headers), abs)
+        }
+        fun proxiedBase(ref: String): String {
+            val abs = resolve(baseUrl, ref.trim()) ?: return ref
+            return proxyRef(ip, registerBase(abs, headers), abs)
+        }
+        var out = Regex("<BaseURL>([^<]+)</BaseURL>").replace(text) { m ->
+            "<BaseURL>" + proxiedBase(m.groupValues[1]) + "</BaseURL>"
+        }
+        val mediaAttr = Regex("(media|initialization)=\"([^\"]*)\"")
+        out = mediaAttr.replace(out) { m ->
+            val value = m.groupValues[2]
+            // Template variables are substituted by the receiver; proxying
+            // the literal template would register a bogus upstream URL.
+            if ('$' in value) m.value
+            else "${m.groupValues[1]}=\"" + proxied(value) + "\""
+        }
+        return out
+    }
+
     private fun localIpAddress(): String? {
         return try {
-            NetworkInterface.getNetworkInterfaces().toList()
-                .flatMap { it.inetAddresses.toList() }
-                .firstOrNull { !it.isLoopbackAddress && it is Inet4Address && it.isSiteLocalAddress }
-                ?.hostAddress
+            // The first site-local address in interface order is not
+            // necessarily the Wi-Fi one the TV can reach: a VPN (tun),
+            // mobile (rmnet) or tethering interface can come first, and
+            // the TV then gets a proxy URL it can never connect to, so
+            // the stream plays on the phone and never starts on the TV.
+            // Prefer Wi-Fi / ethernet, skip VPN and mobile interfaces,
+            // and prefer the usual home-LAN ranges.
+            val candidates = NetworkInterface.getNetworkInterfaces().toList()
+                .filter { it.isUp && !it.isLoopback }
+                .flatMap { iface -> iface.inetAddresses.toList().map { iface to it } }
+                .filter { (_, addr) ->
+                    !addr.isLoopbackAddress && addr is Inet4Address && addr.isSiteLocalAddress
+                }
+            fun score(iface: NetworkInterface, addr: Inet4Address): Int {
+                val name = iface.name.lowercase()
+                var score = 0
+                when {
+                    name.startsWith("wlan") || name.startsWith("eth") -> score += 10
+                    name.startsWith("tun") || name.startsWith("ppp") ||
+                        name.startsWith("rmnet") || name.startsWith("ccmni") -> score -= 10
+                }
+                val ip = addr.hostAddress ?: ""
+                when {
+                    ip.startsWith("192.168.") -> score += 3
+                    ip.startsWith("10.") -> score += 2
+                    ip.startsWith("172.") -> score += 1
+                }
+                return score
+            }
+            candidates.maxByOrNull { (iface, addr) -> score(iface, addr as Inet4Address) }
+                ?.second?.hostAddress
         } catch (_: Exception) {
             null
         }

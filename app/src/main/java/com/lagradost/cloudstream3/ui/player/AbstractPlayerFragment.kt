@@ -3,13 +3,16 @@ package com.lagradost.cloudstream3.ui.player
 import android.os.Bundle
 import android.view.View
 import android.widget.ImageView
+import android.widget.Toast
 import androidx.annotation.OptIn
 import androidx.annotation.StringRes
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaSession
 import androidx.media3.ui.SubtitleView
 import androidx.viewbinding.ViewBinding
+import com.lagradost.cloudstream3.CommonActivity.showToast
 import com.lagradost.cloudstream3.R
+import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.ui.BaseFragment
 
 enum class PlayerResize(@StringRes val nameRes: Int) {
@@ -120,8 +123,20 @@ abstract class AbstractPlayerFragment<T : ViewBinding>(
         playerHostView = PlayerView(ctx)
         playerHostView?.player = _player
         playerHostView?.callbacks = this
-        playerHostView?.bindViews(binding.root)
-        playerHostView?.initialize()
+        // A throw here used to take the whole process down: on a TV that meant the
+        // app died the moment play was pressed and came back showing its own
+        // safe-mode dialog, with nothing on screen saying why. Report the failure
+        // instead of dying, so the cause is visible and the rest of the app lives.
+        try {
+            playerHostView?.bindViews(binding.root)
+            playerHostView?.initialize()
+        } catch (t: Throwable) {
+            logError(t)
+            showToast(
+                "Player failed: ${t.javaClass.simpleName}: ${t.message ?: "no message"}",
+                Toast.LENGTH_LONG
+            )
+        }
     }
 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean) {

@@ -15,6 +15,7 @@ import com.fasterxml.jackson.annotation.JsonProperty
 import com.lagradost.cloudstream3.ui.player.CustomDecoder.Companion.setSubtitleAlignment
 import com.lagradost.cloudstream3.ui.player.SubtitleData
 import com.lagradost.cloudstream3.ui.subtitles.SaveCaptionStyle
+import java.text.Normalizer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -53,6 +54,50 @@ data class DualSubtitleCue(
     val endMs: Long,
     val text: CharSequence
 )
+
+/**
+ * Characters that can never render correctly in a cue and are never wanted there:
+ * zero-width space, LRM, RLM, ALM and the bidi embeddings/overrides/isolates.
+ */
+private const val INVISIBLE_CUE_CHARS = "\u200B\u200E\u200F\u061C\u202A\u202B\u202C\u202D\u202E\u2066\u2067\u2068\u2069"
+
+/** Arabic Presentation Forms-A (U+FB50-U+FDFF) and -B (U+FE70-U+FEFF). */
+private fun isArabicPresentationForm(c: Char): Boolean {
+    val block = Character.UnicodeBlock.of(c)
+    return block === Character.UnicodeBlock.ARABIC_PRESENTATION_FORMS_A ||
+        block === Character.UnicodeBlock.ARABIC_PRESENTATION_FORMS_B
+}
+
+/**
+ * Repairs subtitle text that the platform cannot shape correctly.
+ *
+ * Arabic presentation forms are pre-shaped glyphs: a subtitle file that stores them instead of
+ * the base letters pins every letter to the form it was saved in. The shaper then has nothing to
+ * join, so the letter keeps its isolated shape and its neighbours fall back to their isolated
+ * forms too, which is what makes a word look split. Mapping them back to the base letters lets
+ * Android shape the word normally again. Clean text is returned untouched.
+ */
+fun normalizeSubtitleText(text: CharSequence): CharSequence {
+    if (text.isEmpty()) return text
+    var needsWork = false
+    for (c in text) {
+        if (isArabicPresentationForm(c) || INVISIBLE_CUE_CHARS.indexOf(c) >= 0) {
+            needsWork = true
+            break
+        }
+    }
+    if (!needsWork) return text
+    val builder = StringBuilder(text.length)
+    for (c in text) {
+        when {
+            INVISIBLE_CUE_CHARS.indexOf(c) >= 0 -> Unit
+            isArabicPresentationForm(c) ->
+                builder.append(Normalizer.normalize(c.toString(), Normalizer.Form.NFKC))
+            else -> builder.append(c)
+        }
+    }
+    return builder.toString()
+}
 
 @OptIn(UnstableApi::class)
 object DualSubtitleManager {
@@ -200,7 +245,7 @@ object DualSubtitleManager {
         // subtitle earlier, i.e. the lookup time is playback position + delay.
         val targetTime = currentPosMs + secondaryDelayMs
         val matchingCue = secondaryCues.find { targetTime in it.startMs..it.endMs }
-        return matchingCue?.text
+        return matchingCue?.text?.let { normalizeSubtitleText(it) }
     }
 
     /**
@@ -279,7 +324,19 @@ object DualSubtitleManager {
     /**
      * Combines the primary cues and the secondary subtitle into the final cue list.
      */
-    fun buildFinalCues(primaryCues: List<Cue>, secondaryText: CharSequence?): List<Cue> {
+    fun buildFinalCues(cues: List<Cue>, secondary: CharSequence?): List<Cue> {
+        // Repair pre-shaped Arabic before anything else touches the text.
+        val primaryCues = cues.map { cue ->
+            val text = cue.text
+            if (text == null) {
+                cue
+            } else {
+                val normalized = normalizeSubtitleText(text)
+                if (normalized === text) cue else cue.buildUpon().setText(normalized).build()
+            }
+        }
+        val secondaryText = secondary?.let { normalizeSubtitleText(it) }
+
         if (secondaryPositionMode == SecondaryPositionMode.SEPARATE) {
             val secondaryCue = buildSeparateSecondaryCue(secondaryText) ?: return primaryCues
             val primaryText = primaryCues.firstOrNull()?.text?.toString()?.trim().orEmpty()

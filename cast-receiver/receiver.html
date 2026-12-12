@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>CloudStream Cast Receiver</title>
+    <!--
+        Custom Cast receiver for CloudStream (see README.md in this folder).
+        This page is loaded by the Chromecast / Google TV, not by the phone.
+        It must be hosted on HTTPS; the URL is registered in the Google Cast
+        SDK Developer Console and the app ID it produces goes into
+        CastOptionsProvider.CUSTOM_RECEIVER_APPLICATION_ID.
+    -->
+    <script src="https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
+    <style>
+        cast-media-player {
+            --splash-image: none;
+            --background-color: #000;
+        }
+    </style>
+</head>
+<body>
+    <!-- The stock CAF media player element. The custom receiver keeps the
+         default playback UI for now; on-TV source/subtitle switching is a
+         follow-up once this receiver is registered and loading. -->
+    <cast-media-player></cast-media-player>
+    <script src="receiver.js"></script>
+</body>
+</html>

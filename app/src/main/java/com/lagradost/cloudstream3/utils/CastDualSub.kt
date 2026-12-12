@@ -12,6 +12,7 @@ import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.concurrent.thread
 
 /**
@@ -29,11 +30,18 @@ data class MergedCastTrack(
     val id: Long,
     val name: String,
     val url: String,
+    /** URL of the source subtitle this track was converted from, if any. */
+    val sourceUrl: String? = null,
 )
 
 object CastSubServer {
-    @Volatile
-    private var vttBytes: ByteArray = ByteArray(0)
+    /**
+     * Converted VTT documents, keyed by track id ("dual" is the legacy key
+     * for the merged dual-subtitle track). One document per key: the old
+     * single-slot server overwrote the previous track whenever another
+     * subtitle was converted, so only one converted track could exist.
+     */
+    private val contents = ConcurrentHashMap<String, ByteArray>()
 
     @Volatile
     private var socket: ServerSocket? = null
@@ -64,15 +72,25 @@ object CastSubServer {
         }
     }
 
+    fun setContent(key: String, vtt: String) {
+        contents[key] = vtt.toByteArray(Charsets.UTF_8)
+    }
+
+    /** Backwards-compatible single-track setter (key "dual"). */
     fun setContent(vtt: String) {
-        vttBytes = vtt.toByteArray(Charsets.UTF_8)
+        setContent("dual", vtt)
     }
 
     /** URL the cast receiver uses to fetch the merged subtitle, or null off-LAN. */
-    fun url(): String? {
+    fun url(key: String): String? {
         val ip = localIpAddress() ?: return null
         if (port == 0) return null
-        return "http://$ip:$port/dual.vtt"
+        return "http://$ip:$port/$key.vtt"
+    }
+
+    /** Backwards-compatible single-track URL (key "dual"). */
+    fun url(): String? {
+        return url("dual")
     }
 
     private fun serve(client: Socket) {
@@ -87,14 +105,19 @@ object CastSubServer {
                     if (line.isEmpty()) break
                 }
                 val method = requestLine.substringBefore(' ').uppercase()
+                val path = requestLine.substringAfter(' ').substringBefore(' ')
+                // "/<key>.vtt" — each converted track is served separately.
+                val key = path.trim('/').substringBefore('.')
+                val body = contents[key]
                 val out = sock.getOutputStream()
                 val cors = "Access-Control-Allow-Origin: *\r\n" +
                         "Access-Control-Allow-Methods: GET, OPTIONS\r\n" +
                         "Access-Control-Allow-Headers: *\r\n"
                 if (method == "OPTIONS") {
                     out.write("HTTP/1.1 204 No Content\r\n${cors}Content-Length: 0\r\n\r\n".toByteArray())
+                } else if (body == null) {
+                    out.write("HTTP/1.1 404 Not Found\r\n${cors}Content-Length: 0\r\n\r\n".toByteArray())
                 } else {
-                    val body = vttBytes
                     out.write(
                         ("HTTP/1.1 200 OK\r\n" +
                                 "Content-Type: text/vtt; charset=utf-8\r\n" +
@@ -136,10 +159,11 @@ object CastDualSub {
         val vtt = mergeToVtt(primaryCues, secondaryCues) ?: return null
 
         CastSubServer.ensureStarted()
-        val url = CastSubServer.url() ?: return null
-        CastSubServer.setContent(vtt)
+        val id = existingTrackCount.toLong()
+        val url = CastSubServer.url(id.toString()) ?: return null
+        CastSubServer.setContent(id.toString(), vtt)
         return MergedCastTrack(
-            id = existingTrackCount.toLong(),
+            id = id,
             name = "${primary.originalName} + ${secondary.originalName}",
             url = url,
         )
@@ -158,12 +182,14 @@ object CastDualSub {
         val vtt = mergeToVtt(cues, emptyList()) ?: return null
 
         CastSubServer.ensureStarted()
-        val url = CastSubServer.url() ?: return null
-        CastSubServer.setContent(vtt)
+        val id = existingTrackCount.toLong()
+        val url = CastSubServer.url(id.toString()) ?: return null
+        CastSubServer.setContent(id.toString(), vtt)
         return MergedCastTrack(
-            id = existingTrackCount.toLong(),
+            id = id,
             name = sub.originalName,
             url = url,
+            sourceUrl = sub.url,
         )
     }
 

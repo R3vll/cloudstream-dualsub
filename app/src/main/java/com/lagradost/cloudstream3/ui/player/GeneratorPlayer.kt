@@ -53,6 +53,7 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.gms.cast.framework.CastButtonFactory
 import com.google.android.gms.cast.framework.CastContext
+import com.google.android.gms.cast.framework.CastSession
 import com.google.android.gms.cast.framework.Session
 import com.google.android.gms.cast.framework.SessionManager
 import com.google.android.gms.cast.framework.SessionManagerListener
@@ -123,7 +124,7 @@ import com.lagradost.cloudstream3.utils.Coroutines.runOnMainThread
 import com.lagradost.cloudstream3.utils.DataStoreHelper
 import com.lagradost.cloudstream3.utils.CastHelper.getCastAudioTracks
 import com.lagradost.cloudstream3.utils.CastHelper.setCastAudioTrack
-import com.lagradost.cloudstream3.utils.CastHelper.castVttTracks
+import com.lagradost.cloudstream3.utils.CastHelper.castTrackIdFor
 import com.lagradost.cloudstream3.utils.CastHelper.setCastSubtitle
 import com.lagradost.cloudstream3.utils.CastHelper.startCast
 import com.lagradost.cloudstream3.utils.DataStoreHelper.SelectedSourceData
@@ -239,7 +240,29 @@ class GeneratorPlayer : FullScreenPlayer() {
         override fun onSessionEnding(session: Session) {}
 
         override fun onSessionEnded(session: Session, error: Int) {
+            // The TV is gone: remember where it stopped so local playback can
+            // continue from there, paused — never auto-play blindly. The
+            // remote client may already be torn down, so a missing position
+            // just leaves the local player where it was paused.
+            val wasCasting = hasCastedCurrentSession
             hasCastedCurrentSession = false
+            // The proxy only serves the TV; forget its entries now.
+            com.lagradost.cloudstream3.utils.CastProxy.stop()
+            if (!wasCasting) return
+            val position = try {
+                (session as? CastSession)?.remoteMediaClient?.approximateStreamPosition
+            } catch (_: Exception) {
+                null
+            } ?: return
+            if (position > 0) {
+                runOnMainThread {
+                    try {
+                        player.seekTo(position)
+                    } catch (t: Throwable) {
+                        logError(t)
+                    }
+                }
+            }
         }
 
         override fun onSessionResuming(session: Session, s: String) {}
@@ -348,6 +371,11 @@ class GeneratorPlayer : FullScreenPlayer() {
                 startTime = player.getPosition(),
                 activeSubtitle = currentSelectedSubtitles,
                 secondarySubtitle = secondarySubtitleData,
+                onAllLinksFailed = {
+                    // Every source failed on the TV: drop the cast state so
+                    // local playback can resume from where it was paused.
+                    hasCastedCurrentSession = false
+                },
             ) ?: false
             if (success) {
                 // Keep the player open: its Sources/Subtitles/Tracks pickers are
@@ -479,8 +507,9 @@ class GeneratorPlayer : FullScreenPlayer() {
             // instant single-track switch only applies without a secondary sub.
             if (secondarySubtitleData == null) {
                 val subs = castSubtitles.ifEmpty { viewModel.state.subtitles.toList() }
-                if (subtitle != null && castVttTracks(subs).none { it.second.url == subtitle.url }) {
-                    // Internet subtitles are usually not WebVTT; convert and cast
+                if (subtitle != null && castTrackIdFor(subs, subtitle) == null) {
+                    // No cast track for it yet (e.g. an embedded subtitle, or
+                    // one that failed conversion): convert and reload the cast.
                     castDualSubtitles(subtitle, null)
                 } else {
                     activity?.getCastSession().setCastSubtitle(subs, subtitle)

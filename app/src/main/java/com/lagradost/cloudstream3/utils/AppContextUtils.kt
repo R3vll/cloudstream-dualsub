@@ -829,14 +829,23 @@ object AppContextUtils {
     }
 
     fun Context.isConnectedToChromecast(): Boolean {
-        if (isCastApiAvailable()) {
-            val executor: Executor = Executors.newSingleThreadExecutor()
-            val castContext = CastContext.getSharedInstance(this, executor)
-            if (castContext.result.castState == CastState.CONNECTED) {
-                return true
+        return try {
+            if (isCastApiAvailable()) {
+                val executor: Executor = Executors.newSingleThreadExecutor()
+                val castContext = CastContext.getSharedInstance(this, executor)
+                // getResult() throws while the Cast task is still initialising
+                // (Task is not yet complete). On a TV that init is slow or can
+                // fail outright, and the exception used to propagate out of the
+                // episode click, which launchSafe swallows: pressing play then
+                // did nothing at all. Treat "not ready" as "not casting".
+                castContext.isSuccessful && castContext.result.castState == CastState.CONNECTED
+            } else {
+                false
             }
+        } catch (t: Throwable) {
+            logError(t)
+            false
         }
-        return false
     }
 
     /**
